@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import os
 from pathlib import Path
 from typing import Any
 
+from agentops_assessment.backend import database
 from agentops_assessment.integrations.bi import BIClient
 from agentops_assessment.integrations.erp import ERPClient
 from agentops_assessment.integrations.exceptions import TransientIntegrationError
@@ -26,12 +28,12 @@ class ToolRegistry:
     @classmethod
     def with_default_clients(
         cls,
-        fixtures_dir: str | Path = "fixtures",
+        fixtures_dir: str | Path | None = None,
         retry_attempts: int = 1,
         supplier_fail_first: bool = False,
     ) -> "ToolRegistry":
         registry = cls(retry_attempts=retry_attempts)
-        fixtures = Path(fixtures_dir)
+        fixtures = Path(fixtures_dir or os.getenv("ASSESSMENT_FIXTURES_DIR", "fixtures"))
         erp = ERPClient(fixtures / "business" / "erp_inventory.json")
         bi = BIClient(fixtures / "business" / "bi_sales.json")
         oa = OAClient(fixtures / "business" / "oa_rules.json")
@@ -67,9 +69,7 @@ class ToolRegistry:
             self.last_call_attempts[name] = attempts
             try:
                 result = self._tools[name](args)
-                # TODO(candidate/P1): 规范化工具输出，并对敏感字段做脱敏；
-                # vendor_secret、unit_cost_usd 等不得进入 result/events/audit。
-                return result
+                return database.redact(result)
             except TransientIntegrationError as exc:
                 last_error = exc
                 continue

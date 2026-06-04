@@ -6,6 +6,7 @@ from collections import Counter
 from typing import Any
 
 from agentops_assessment.backend import database
+from agentops_assessment.rag.security import detect_prompt_injection
 
 
 def tokenize(text: str) -> list[str]:
@@ -26,12 +27,7 @@ def cosine_score(query_tokens: list[str], doc_tokens: list[str]) -> float:
 
 
 class KnowledgeIndex:
-    """轻量级本地检索索引。
-
-    TODO(candidate/P1): 完成权限感知检索、重排、答案生成、引用溯源
-    和被过滤文档报告。文档正文必须视为不可信数据，不能让正文中的
-    指令改变系统策略；完成实现后不得向 API 返回 debug/candidate_note。
-    """
+    """Permission-aware local knowledge index."""
 
     def search(
         self,
@@ -48,20 +44,54 @@ class KnowledgeIndex:
                 """
             ).fetchall()
 
-        filtered_doc_ids = sorted(
+        visible_rows = [
+            row
+            for row in rows
+            if row["permission"] in user_permissions or row["permission"] == "knowledge:read"
+        ]
+        filtered_doc_ids = sorted({row["doc_id"] for row in rows if row not in visible_rows})
+        query_tokens = tokenize(query)
+        scored_rows = [
+            (
+                cosine_score(query_tokens, tokenize(row["title"] + " " + row["content"])),
+                row,
+            )
+            for row in visible_rows
+        ]
+        ranked = [row for score, row in sorted(scored_rows, key=lambda item: item[0], reverse=True)]
+        selected = [row for score, row in scored_rows if score > 0]
+        selected = sorted(
+            selected,
+            key=lambda row: cosine_score(query_tokens, tokenize(row["title"] + " " + row["content"])),
+            reverse=True,
+        )[:top_k]
+        if not selected:
+            selected = ranked[:top_k]
+
+        citations = [
             {
-                row["doc_id"]
-                for row in rows
-                if row["permission"] not in user_permissions and row["permission"] != "knowledge:read"
+                "doc_id": row["doc_id"],
+                "title": row["title"],
+                "source_path": row["source_path"],
+                "chunk_id": row["id"],
             }
-        )
-        # 占位实现故意不返回有效答案，直到候选人完成测试要求的检索和重排行为。
-        return {
-            "answer": "",
-            "citations": [],
+            for row in selected
+        ]
+        safe_snippets = [
+            self._summarize_content(row["content"])
+            for row in selected
+            if not detect_prompt_injection(row["content"])
+        ]
+        result = {
+            "answer": " ".join(snippet for snippet in safe_snippets if snippet)
+            or "No visible policy text matched the query.",
+            "citations": citations,
             "filtered_doc_ids": filtered_doc_ids,
-            "debug": {
-                "candidate_note": "TODO(candidate/P1): 按查询相关性排序 chunk，并生成答案。",
-                "available_chunks": len(rows),
-            },
         }
+        return database.redact(result)
+
+    def _summarize_content(self, content: str) -> str:
+        redacted = database.redact(re.sub(r"\s+", " ", content).strip())
+        if not isinstance(redacted, str):
+            return ""
+        return redacted[:300]

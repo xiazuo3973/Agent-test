@@ -32,6 +32,7 @@ class RunOut(BaseModel):
     requested_by: str
     status: str
     result: dict[str, Any] | None = None
+    steps: list[dict[str, Any]] = []
     error: str | None = None
     token_cost: int = 0
     created_at: str
